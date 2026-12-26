@@ -2,9 +2,9 @@ __pycache__/
 *.pyc
 .DS_Store
 
-# Beads / Dolt files (added by bd init)
+# Local issue tracker
+.beads/
+.beads*
 .dolt/
 *.db
-.beads-credential-key
-.beads/proxieddb/
 *.gate.lock*
