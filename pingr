@@ -158,6 +158,7 @@ class State:
         self.throughput_running = False
         self.ts_ping_running = False
         self.baseline = {n: None for n in NAMES}
+        self.ts_baseline = {}
         self.ts = {}  # hostname -> deque[(ts, rtt | None)], online peers only
         self.last_tick = time.time()
         self.last_payload = None
@@ -194,7 +195,7 @@ class State:
             for name in list(self.ts):
                 if name not in active:
                     del self.ts[name]
-                    self.baseline.pop(name, None)
+                    self.ts_baseline.pop(name, None)
 
     def set_ts_exit(self, exit_node):
         with self.lock:
@@ -266,6 +267,10 @@ class State:
         with self.lock:
             self.throughput_running = False
 
+    def is_throughput_running(self):
+        with self.lock:
+            return self.throughput_running
+
     def try_start_ts_ping(self):
         with self.lock:
             if self.ts_ping_running:
@@ -317,9 +322,11 @@ class State:
             for name in names:
                 stats[name] = row_stats(self, name, now)
                 points[name] = points_for(self, name, now, window)
+            ts_stats = {}
+            ts_points = {}
             for name in ts_names:
-                stats[name] = row_stats(self, name, now, 300)
-                points[name] = points_for(self, name, now, window)
+                ts_stats[name] = row_stats(self, name, now, 300, is_ts=True)
+                ts_points[name] = points_for(self, name, now, window, is_ts=True)
             worst = select_worst(stats, names)
             alt_points = {
                 other: points_for(self, worst, now, ZOOMS[other][0])
@@ -340,6 +347,8 @@ class State:
                 "ts_names": ts_names,
                 "stats": stats,
                 "points": points,
+                "ts_stats": ts_stats,
+                "ts_points": ts_points,
                 "worst": worst,
                 "alt_points": alt_points,
             }
@@ -488,6 +497,44 @@ def pinger(name, st, stop):
             kill(proc)
 
 
+def probe_http(host, path, ctx=None, timeout=5):
+    conn = None
+    try:
+        conn = http.client.HTTPSConnection(host, timeout=timeout, context=ctx)
+        t0 = time.monotonic()
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        value = (time.monotonic() - t0) * 1000 if resp.status == 204 else None
+        resp.read()
+        return value
+    except (OSError, http.client.HTTPException):
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def probe_dns(host):
+    t0 = time.monotonic()
+    try:
+        socket.getaddrinfo(host, 443)
+        return (time.monotonic() - t0) * 1000
+    except OSError:
+        return None
+
+
+def probe_icmp(addr, timeout_ms=900, proc_timeout=3):
+    out = run([PING, "-n", "-c", "1", "-W", str(timeout_ms), addr], timeout=proc_timeout)
+    for line in out.splitlines():
+        value = parse_ping_line(line)
+        if isinstance(value, float):
+            return value
+    return None
+
+
 def http_probe(st, stop):
     ctx = ssl.create_default_context()  # shortcut: one 204 per endpoint per 30s, TTFB only,
     # it says the path works, not how much bandwidth it has - use 't' for throughput
@@ -503,29 +550,13 @@ def http_probe(st, stop):
         for name, (host, path) in HTTP.items():
             if stop.is_set() or st.is_paused():
                 break
-            value = None
-            conn = None
-            try:
-                conn = http.client.HTTPSConnection(host, timeout=5, context=ctx)
-                t0 = time.monotonic()
-                conn.request("GET", path)
-                resp = conn.getresponse()
-                value = (time.monotonic() - t0) * 1000 if resp.status == 204 else None
-                resp.read()
-            except (OSError, http.client.HTTPException):
-                value = None
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except OSError:
-                        pass
-            st.record_http(name, time.time(), value)
+            st.record_http(name, time.time(), probe_http(host, path, ctx=ctx))
         if confirm:
             confirm = False
         elif woken and not stop.is_set() and not st.is_paused():
             with st.lock:
-                need_confirm = all(st.http_fail[n] == 1 for n in HTTP)
+                need_confirm = (all(st.http_fail[n] >= 1 for n in HTTP)
+                                and any(st.http_fail[n] == 1 for n in HTTP))
             if need_confirm:
                 confirm = True
                 stop.wait(1.0)
@@ -544,13 +575,7 @@ def dns_probe(st, stop):
         if st.is_paused():
             stop.wait(0.5)
             continue
-        t0 = time.monotonic()
-        try:
-            socket.getaddrinfo(DNS_HOST, 443)
-            value = (time.monotonic() - t0) * 1000
-        except OSError:
-            value = None
-        st.record_sample("dns", time.time(), value)
+        st.record_sample("dns", time.time(), probe_dns(DNS_HOST))
         stop.wait(30)
 
 
@@ -582,11 +607,10 @@ def ts_probe(st, stop):
         def _ping_peer(name, addr):
             if stop.is_set() or st.is_paused():
                 return
-            out = run([PING, "-n", "-c", "1", "-W", "1500", addr], timeout=4)
+            value = probe_icmp(addr, timeout_ms=1500, proc_timeout=4)
             if stop.is_set() or st.is_paused():
                 return
-            m = re.search(r"time=([\d.]+)", out)
-            st.record_ts(name, time.time(), float(m.group(1)) if m else None)
+            st.record_ts(name, time.time(), value)
 
         if peers and not (stop.is_set() or st.is_paused()):
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(peers))) as pool:
@@ -731,14 +755,16 @@ def clock(st, stop):
                 n: median(v for ts, v in pts if now - ts <= 3600)
                 for n, pts in series_snap.items()
             }
-            for n, pts in ts_snap.items():
-                new_base[n] = median(v for ts, v in pts if now - ts <= 3600)
+            new_ts_base = {
+                n: median(v for ts, v in pts if now - ts <= 3600)
+                for n, pts in ts_snap.items()
+            }
             with st.lock:
                 for n in NAMES:
                     st.baseline[n] = new_base[n]
                 for n in st.ts:
-                    if n in new_base:
-                        st.baseline[n] = new_base[n]
+                    if n in new_ts_base:
+                        st.ts_baseline[n] = new_ts_base[n]
 
         if now - last_persist >= PERSIST_EVERY:
             last_persist = now
@@ -851,13 +877,13 @@ def severity(value, cls):
     return 3
 
 
-def series_for(st, name):
-    return st.ts.get(name, st.series.get(name, ()))
+def series_for(st, name, is_ts=False):
+    return (st.ts if is_ts else st.series).get(name, ())
 
 
-def points_for(st, name, now, window):
-    if name in st.ts or window < 86400:
-        return list(series_for(st, name))
+def points_for(st, name, now, window, is_ts=False):
+    if is_ts or window < 86400:
+        return list(series_for(st, name, is_ts=is_ts))
     return [(m, None if v[2] > 0 else (v[0] / v[1] if v[1] > 0 else None))
             for m, v in sorted(st.minutes[name].items()) if now - m <= 86400]
 
@@ -889,13 +915,13 @@ def sparkline(scr, y, x, points, cls, now, window, cols, ascii_mode, width):
             scr.addnstr(y, x + i, ch, 1, curses.color_pair(pair) | (curses.A_BOLD if pair == 4 else 0))
 
 
-def row_stats(st, name, now, window=None):
-    window = window or (300 if (name in HTTP or name == "dns") else 60)
-    points = [v for ts, v in list(series_for(st, name))
+def row_stats(st, name, now, window=None, is_ts=False):
+    window = window or (300 if (is_ts or name in HTTP or name == "dns") else 60)
+    points = [v for ts, v in list(series_for(st, name, is_ts=is_ts))
               if now - ts <= window and v not in ("gap", "gw")]
     current = points[-1] if points else None
     loss = 100.0 * sum(1 for v in points if v is None) / len(points) if points else 0.0
-    base = st.baseline.get(name)
+    base = (st.ts_baseline if is_ts else st.baseline).get(name)
     delta = (current - base) if current is not None and base is not None else None
     return current, loss, delta
 
@@ -917,6 +943,7 @@ def draw(scr, st, zoom, ascii_mode, help_on):
         note, paused = snap["note"], snap["paused"]
         names, ts_names = snap["names"], snap["ts_names"]
         stats, pts = snap["stats"], snap["points"]
+        ts_stats, ts_pts = snap["ts_stats"], snap["ts_points"]
         worst, alt_pts = snap["worst"], snap["alt_points"]
 
         header = f"pingr {time.strftime('%H:%M:%S')}  {dev or '-'} {ip or '-'}  gw {gw or '-'}"
@@ -972,13 +999,13 @@ def draw(scr, st, zoom, ascii_mode, help_on):
             for name in ts_names:
                 if y >= bottom:
                     break
-                current, loss, delta = stats[name]
+                current, loss, delta = ts_stats[name]
                 delta_text = "" if delta is None else f"{delta:+.0f}ms"
                 meta = (f"{'ts':<6}{name[:16]:<16}{fmt_ms(current):>7}"
                         f"{delta_text:>8}{loss:>5.0f}%  ")
                 scr.addnstr(y, 0, meta, meta_w)
                 if cols > 0 and graph_x < width - 1:
-                    sparkline(scr, y, graph_x, pts[name], cls_of(name), now, ZOOMS[zoom][0], cols, ascii_mode, width)
+                    sparkline(scr, y, graph_x, ts_pts[name], "wan", now, ZOOMS[zoom][0], cols, ascii_mode, width)
                 y += 1
 
         if bottom >= y + 3:
@@ -1096,7 +1123,11 @@ def ts_ping(st):
         if not name:
             st.set_note("no tailscale exit node in use", ttl=NOTE_TTL)
             return
-        out = run([TS_BIN, "ping", "-c", "3", name], timeout=20)
+        bin_path = ts_bin()
+        if not bin_path:
+            st.set_note("tailscale CLI not found", ttl=NOTE_TTL)
+            return
+        out = run([bin_path, "ping", "-c", "3", name], timeout=20)
         lines = [line for line in out.strip().splitlines() if line]
         note = lines[-1][:200] if lines else "no reply"
         st.set_note(note, ttl=NOTE_TTL)
@@ -1126,7 +1157,7 @@ def curses_main(st, stop, zoom, ascii_mode):
         z = zoom
         while not stop.is_set():
             draw(scr, st, z, ascii_mode, help_on)
-            scr.timeout(200 if getattr(st, "throughput_running", False) else 1000)
+            scr.timeout(200 if st.is_throughput_running() else 1000)
             key = scr.getch()
             if key == curses.KEY_RESIZE:
                 continue
@@ -1159,41 +1190,26 @@ def headless(st, stop):
 
 def snapshot(use_http):
     dev, gw, route_dev, _ = resolve()
-    rows = [("lan", gw or "-"), ("wan1", "1.1.1.1"), ("wan2", "9.9.9.9")]
+    rows = [("lan", gw or "-"), ("wan1", ADDR["wan1"]), ("wan2", ADDR["wan2"])]
     if use_http:
         rows += [("dns", DNS_HOST)] + [(n, HTTP[n][0]) for n in HTTP]
-    results, bad = [], False
-    for name, addr in rows:
+    ctx = ssl.create_default_context() if use_http else None
+
+    def _run_probe(name, addr):
         if addr == "-":
-            results.append((name, addr, None))
-            bad = True
-            continue
+            return None
         if name == "dns":
-            t0 = time.time()
-            try:
-                socket.getaddrinfo(addr, 443)
-                value = (time.time() - t0) * 1000
-            except OSError:
-                value = None
-        elif name in HTTP:
-            value = None
-            try:
-                conn = http.client.HTTPSConnection(addr, timeout=5)
-                t0 = time.time()
-                conn.request("GET", HTTP[name][1])
-                resp = conn.getresponse()
-                value = (time.time() - t0) * 1000 if resp.status == 204 else None
-                resp.read()
-                conn.close()
-            except (OSError, http.client.HTTPException):
-                pass
-        else:
-            out = run([PING, "-c", "1", "-W", "900", addr], timeout=3)
-            m = re.search(r"time=([\d.]+)", out)
-            value = float(m.group(1)) if m else None
-        bad = bad or value is None
-        results.append((name, addr, value))
+            return probe_dns(addr)
+        if name in HTTP:
+            return probe_http(addr, HTTP[name][1], ctx=ctx)
+        return probe_icmp(addr)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(rows)) as pool:
+        futures = [pool.submit(_run_probe, name, addr) for name, addr in rows]
+        results = [(name, addr, fut.result()) for (name, addr), fut in zip(rows, futures)]
+    bad = False
     for name, addr, value in results:
+        bad = bad or value is None
         print(f"{name:<10} {addr:<21}{fmt_ms(value):>8}")
     print(f"route {route_dev or '-'}  gw {dev or '-'}/{gw or '-'}")
     return 0 if not bad else 1
@@ -1267,6 +1283,10 @@ def selftest():
             assert st_h.minutes["dns"][m0] == [600.0, 60, 0]
             persist(st_h)
             assert HIST.exists() and st_h.last_payload is not None
+            # duplicate payload skips rewriting history.json
+            os.utime(HIST, (m0, m0))
+            persist(st_h)
+            assert int(HIST.stat().st_mtime) == m0
             # partial loss marks the minute lost (None) in 24h zoom
             m_loss = m0 + 120
             st_h.record_sample("lan", m_loss, 5.0)
@@ -1293,6 +1313,86 @@ def selftest():
             assert st_load.minutes["lan"] == {}
         finally:
             HIST = orig_hist
+    # parse_ping_line covers RTT, ICMP errors, and SKIP lines
+    assert parse_ping_line("64 bytes from 1.1.1.1: icmp_seq=0 ttl=57 time=12.345 ms") == 12.345
+    for err_line in (
+        "Request timeout for icmp_seq 1",
+        "ping: sendto: No route to host",
+        "36 bytes from 192.168.1.1: Destination Host Unreachable",
+        "36 bytes from 192.168.1.1: Destination Net Unreachable",
+        "36 bytes from 192.168.1.1: Time to live exceeded",
+        "36 bytes from 192.168.1.1: Communication prohibited by filter",
+        "ping: sendto: Host is down",
+    ):
+        assert parse_ping_line(err_line) is None, err_line
+    for skip_line in ("", "PING 1.1.1.1 (1.1.1.1): 56 data bytes", "--- 1.1.1.1 ping statistics ---"):
+        assert parse_ping_line(skip_line) is SKIP, skip_line
+    # recent() stops immediately at 'gap' and 'gw'
+    for mark in ("gap", "gw"):
+        st_r = State()
+        st_r.series["lan"].extend([
+            (now - 4, None), (now - 3, None), (now - 2, mark), (now - 1, None),
+        ])
+        assert recent(st_r, "lan") == [None]
+    # select_worst() picks worst at 0% loss and >0% loss, ignores unsampled rows
+    assert select_worst(
+        {"lan": (10.0, 0.0, None), "wan1": (300.0, 0.0, None), "wan2": (None, 0.0, None)},
+        ("lan", "wan1", "wan2"),
+    ) == "wan1"
+    assert select_worst(
+        {"lan": (10.0, 0.0, None), "wan1": (500.0, 0.0, None), "wan2": (20.0, 5.0, None)},
+        ("lan", "wan1", "wan2"),
+    ) == "wan2"
+    assert select_worst(
+        {"lan": (None, 0.0, None), "wan1": (15.0, 0.0, None)},
+        ("lan", "wan1"),
+    ) == "wan1"
+    # online_peers() short DNSName keying, HostName fallback, and deduplication
+    assert online_peers({"Peer": {
+        "a": {"HostName": "box-a", "DNSName": "alpha.tail.ts.net.", "Online": True,
+              "TailscaleIPs": ["fd7a::1", "100.64.0.1"]},
+        "b": {"HostName": "alpha", "Online": True, "TailscaleIPs": ["100.64.0.2"]},
+        "c": {"HostName": "solo", "Online": True, "TailscaleIPs": ["100.64.0.3"]},
+        "d": {"HostName": "off", "Online": False, "TailscaleIPs": ["100.64.0.4"]},
+        "e": {"HostName": "v6", "Online": True, "TailscaleIPs": ["fd7a::5"]},
+    }}) == [("alpha-1", "100.64.0.1"), ("alpha-2", "100.64.0.2"), ("solo", "100.64.0.3")]
+    # parse_nwi_ipv4() ignores REACH and IPv6 section
+    sample_nwi = (
+        "Network information\n\n"
+        "IPv4 network interface information\n"
+        "  utun11 : flags      : 0x7 (IPv4,IPv6,DNS)\n"
+        "           address    : 100.85.158.58\n"
+        "     en7 : flags      : 0x5 (IPv4,DNS)\n"
+        "           address    : 192.168.0.165\n\n"
+        "   REACH : flags 0x00000003 (Reachable)\n\n"
+        "IPv6 network interface information\n"
+        "  utun11 : flags      : 0x7\n"
+        "           address    : fd7a::1\n"
+    )
+    assert parse_nwi_ipv4(sample_nwi) == [("utun11", "100.85.158.58"), ("en7", "192.168.0.165")]
+    # note TTL expiry and overlap guards
+    st_n = State()
+    st_n.set_note("done", ttl=0)
+    assert st_n.snapshot_for_draw(now, 0)["note"] == ""
+    assert st_n.try_start_throughput() and not st_n.try_start_throughput()
+    st_n.finish_throughput()
+    assert st_n.try_start_throughput()
+    assert st_n.try_start_ts_ping() and not st_n.try_start_ts_ping()
+    st_n.finish_ts_ping()
+    assert st_n.try_start_ts_ping()
+    # TS peer named like a main target must not shadow main series/baseline
+    st_col = State()
+    st_col.record_sample("dns", now, 12.0)
+    st_col.record_ts("dns", now, 99.0)
+    st_col.baseline["dns"] = 10.0
+    st_col.ts_baseline["dns"] = 90.0
+    snap_col = st_col.snapshot_for_draw(now, 0)
+    assert snap_col["stats"]["dns"][0] == 12.0
+    assert snap_col["ts_stats"]["dns"][0] == 99.0
+    assert snap_col["points"]["dns"] == [(now, 12.0)]
+    assert snap_col["ts_points"]["dns"] == [(now, 99.0)]
+    st_col.sync_ts_peers([])
+    assert st_col.baseline["dns"] == 10.0 and "dns" not in st_col.ts_baseline
     print("selftest ok")
 
 
