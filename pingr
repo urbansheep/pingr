@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import subprocess
@@ -39,10 +40,12 @@ MAXLEN = {"lan": 3600, "wan1": 3600, "wan2": 3600, "dns": 120,
           "gstatic": 120, "cloudflare": 120}
 DOWN_AFTER = 3          # consecutive losses before a target counts as down
 RESOLVE_EVERY = 5       # seconds between network parameter reads
+PERSIST_EVERY = 60      # seconds between history writes
 CONFIRM = 2             # identical reads needed before adopting a changed gateway
 TS_EVERY = 10           # seconds between ts-host probe rounds
 TS_LEN = 120            # samples kept per ts host (20 min at 10 s)
 TS_MAX = 8              # ts hosts probed and shown at most
+NOTE_TTL = 60           # seconds before finished status notes clear
 
 
 _LOG_LOCK = threading.Lock()
@@ -104,13 +107,27 @@ class State:
         self.pending, self.pending_n = (None, None, None), 0
         self.paused = False
         self.http_enabled = True
+        self.http_wake = threading.Event()
         self.note = ""
+        self.note_until = None
+        self.throughput_running = False
+        self.ts_ping_running = False
         self.baseline = {n: None for n in NAMES}
         self.ts = {}  # hostname -> deque[(ts, rtt | None)], online peers only
         self.last_tick = time.time()
+        self.last_payload = None
 
     def _append_sample(self, name, ts, value):
         self.series[name].append((ts, value))
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            minute = int(ts // 60) * 60
+            acc = self.minutes[name].setdefault(minute, [0.0, 0, 0])
+            acc[0] += value
+            acc[1] += 1
+        elif value is None:
+            minute = int(ts // 60) * 60
+            acc = self.minutes[name].setdefault(minute, [0.0, 0, 0])
+            acc[2] += 1
 
     def record_sample(self, name, ts, value):
         with self.lock:
@@ -187,18 +204,49 @@ class State:
         with self.lock:
             return self.paused
 
-    def set_note(self, text):
+    def set_note(self, text, ttl=None):
         with self.lock:
             self.note = text
+            self.note_until = (time.monotonic() + ttl) if (text and ttl is not None) else None
+
+    def try_start_throughput(self):
+        with self.lock:
+            if self.throughput_running:
+                return False
+            self.throughput_running = True
+            return True
+
+    def finish_throughput(self):
+        with self.lock:
+            self.throughput_running = False
+
+    def try_start_ts_ping(self):
+        with self.lock:
+            if self.ts_ping_running:
+                return False
+            self.ts_ping_running = True
+            return True
+
+    def finish_ts_ping(self):
+        with self.lock:
+            self.ts_ping_running = False
 
     def pinger_config(self, name):
         with self.lock:
             target = self.gw if name == "lan" else ADDR[name]
             return self.paused, self.gen, target
 
-    def register_proc(self, name, proc):
+    def register_proc(self, name, proc, stop=None):
         with self.lock:
+            if stop is not None and stop.is_set():
+                return False
             self.procs[name] = proc
+            return True
+
+    def unregister_proc(self, name, proc):
+        with self.lock:
+            if self.procs.get(name) is proc:
+                del self.procs[name]
 
     def pop_all_procs(self):
         with self.lock:
@@ -212,6 +260,9 @@ class State:
 
     def snapshot_for_draw(self, now, zoom):
         with self.lock:
+            if self.note and self.note_until is not None and time.monotonic() >= self.note_until:
+                self.note = ""
+                self.note_until = None
             names = NAMES if self.http_enabled else HOPS
             ts_names = list(self.ts)[:TS_MAX]
             window = ZOOMS[zoom][0]
@@ -255,7 +306,15 @@ class State:
 
 
 def recent(st, name, k=DOWN_AFTER):
-    return [v for _, v in list(st.series[name]) if v not in ("gap", "gw")][-k:]
+    out = []
+    for _, v in reversed(st.series[name]):
+        if v in ("gap", "gw"):
+            break
+        out.append(v)
+        if len(out) >= k:
+            break
+    out.reverse()
+    return out
 
 
 def compute_mode(st):
@@ -288,70 +347,154 @@ def median(values):
     return values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
 
 
+SKIP = object()
+_PING_LOSS_SUBSTRS = (
+    "timeout",
+    "no route",
+    "sendto",
+    "unreachable",
+    "time to live exceeded",
+    "communication prohibited",
+    "host is down",
+)
+
+
+def parse_ping_line(line):
+    m = re.search(r"time=([\d.]+)", line)
+    if m:
+        return float(m.group(1))
+    low = line.lower()
+    if any(tok in low for tok in _PING_LOSS_SUBSTRS):
+        return None
+    return SKIP
+
+
 def kill(proc):
-    if proc:
+    if not proc:
+        return
+    try:
         try:
             proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.kill()
             try:
                 proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                proc.kill()
-        except OSError:
-            pass
+                pass
+    except OSError:
+        pass
+    finally:
+        if proc.stdout:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
 
 
 def pinger(name, st, stop):
     proc = None
     gen = -1
-    while not stop.is_set():
-        paused, gen_now, target = st.pinger_config(name)
-        if paused or not target:
+    try:
+        while not stop.is_set():
+            paused, gen_now, target = st.pinger_config(name)
+            if paused or not target:
+                if proc is not None:
+                    st.unregister_proc(name, proc)
+                    kill(proc)
+                    proc = None
+                stop.wait(0.3)
+                continue
+            if proc is None or gen != gen_now:
+                if proc is not None:
+                    st.unregister_proc(name, proc)
+                    kill(proc)
+                    proc = None
+                gen = gen_now
+                try:
+                    proc = subprocess.Popen(
+                        [PING, "-n", "-i", "1", "-W", "900", target],
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, bufsize=1,
+                    )
+                except OSError:
+                    proc = None
+                    stop.wait(0.5)
+                    continue
+                if not st.register_proc(name, proc, stop):
+                    kill(proc)
+                    proc = None
+                    break
+            try:
+                line = proc.stdout.readline()
+            except (OSError, ValueError):
+                line = ""
+            if not line:
+                st.unregister_proc(name, proc)
+                kill(proc)
+                proc, gen = None, -1
+                stop.wait(0.5)
+                continue
+            value = parse_ping_line(line)
+            if value is SKIP:
+                continue
+            st.record_sample(name, time.time(), value)
+    finally:
+        if proc is not None:
+            st.unregister_proc(name, proc)
             kill(proc)
-            proc = None
-            stop.wait(0.3)
-            continue
-        if proc is None or gen != gen_now:
-            kill(proc)
-            gen = gen_now
-            proc = subprocess.Popen([PING, "-i", "1", "-W", "900", target],
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    text=True, bufsize=1)
-            st.register_proc(name, proc)
-        line = proc.stdout.readline()
-        if not line:
-            proc, gen = None, -1
-            continue
-        m = re.search(r"time=([\d.]+)", line)
-        if m:
-            value = float(m.group(1))
-        elif "timeout" in line or "No route" in line or "sendto" in line:
-            value = None
-        else:
-            continue
-        st.record_sample(name, time.time(), value)
 
 
 def http_probe(st, stop):
     ctx = ssl.create_default_context()  # shortcut: one 204 per endpoint per 30s, TTFB only,
     # it says the path works, not how much bandwidth it has - use 't' for throughput
+    confirm = False
     while not stop.is_set():
+        if st.is_paused():
+            confirm = False
+            stop.wait(0.5)
+            continue
+        woken = st.http_wake.is_set()
+        if woken:
+            st.http_wake.clear()
         for name, (host, path) in HTTP.items():
-            if st.is_paused():
-                stop.wait(0.5)
-                continue
+            if stop.is_set() or st.is_paused():
+                break
             value = None
+            conn = None
             try:
                 conn = http.client.HTTPSConnection(host, timeout=5, context=ctx)
-                t0 = time.time()
+                t0 = time.monotonic()
                 conn.request("GET", path)
                 resp = conn.getresponse()
-                value = (time.time() - t0) * 1000 if resp.status == 204 else None
+                value = (time.monotonic() - t0) * 1000 if resp.status == 204 else None
                 resp.read()
-                conn.close()
             except (OSError, http.client.HTTPException):
                 value = None
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
             st.record_http(name, time.time(), value)
-        stop.wait(30)
+        if confirm:
+            confirm = False
+        elif woken and not stop.is_set() and not st.is_paused():
+            with st.lock:
+                need_confirm = all(st.http_fail[n] == 1 for n in HTTP)
+            if need_confirm:
+                confirm = True
+                stop.wait(1.0)
+                continue
+        deadline = time.monotonic() + 30
+        while not stop.is_set() and not st.http_wake.is_set() and time.monotonic() < deadline:
+            if st.is_paused():
+                break
+            stop.wait(0.5)
 
 
 def dns_probe(st, stop):
@@ -361,10 +504,10 @@ def dns_probe(st, stop):
         if st.is_paused():
             stop.wait(0.5)
             continue
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             socket.getaddrinfo(DNS_HOST, 443)
-            value = (time.time() - t0) * 1000
+            value = (time.monotonic() - t0) * 1000
         except OSError:
             value = None
         st.record_sample("dns", time.time(), value)
@@ -394,37 +537,22 @@ def persist(st):
     cutoff = time.time() - 86400
     with st.lock:
         for name in NAMES:
-            agg = {}
-            for ts, v in list(st.series[name]):
-                minute = int(ts // 60) * 60
-                if minute < cutoff:
-                    continue
-                acc = agg.setdefault(minute, [0.0, 0, 0])
-                if isinstance(v, (int, float)):
-                    acc[0] += v
-                    acc[1] += 1
-                elif v is None:
-                    acc[2] += 1
-            # the ring covers the last hour, so re-deriving only those minutes is enough
-            # shortcut: a restart mid-minute rewrites that minute with a partial count;
-            # harmless for a trend view, revisit if the 24h band ever needs exact totals
-            st.minutes[name].update({m: [round(s, 2), n, l] for m, (s, n, l) in agg.items()})
             st.minutes[name] = {m: v for m, v in st.minutes[name].items() if m >= cutoff}
-        snapshot = {n: dict(st.minutes[n]) for n in NAMES}
+        snapshot = {n: {m: [round(v[0], 2), v[1], v[2]] for m, v in st.minutes[n].items()}
+                    for n in NAMES}
+    payload = json.dumps(snapshot, separators=(",", ":"))
+    with st.lock:
+        if payload == st.last_payload:
+            return
     try:
         HIST.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(snapshot, separators=(",", ":"))
-        if payload == persist.last:
-            return
-        persist.last = payload
         tmp = HIST.with_suffix(".tmp")
         tmp.write_text(payload)
         os.replace(tmp, HIST)
     except OSError:
-        pass
-
-
-persist.last = None
+        return
+    with st.lock:
+        st.last_payload = payload
 
 
 def online_peers(data):
@@ -465,6 +593,7 @@ def clock(st, stop):
     last_resolve = 0.0
     last_persist = 0.0
     last_ts = 0.0
+    prev_anchors_down = False
     while not stop.is_set():
         now = time.time()
         gap = st.check_gap(now)
@@ -486,6 +615,14 @@ def clock(st, stop):
         mode_log = None
         with st.lock:
             mode = compute_mode(st)
+            wan1_r = recent(st, "wan1")
+            wan2_r = recent(st, "wan2")
+            anchors_down = (
+                len(wan1_r) == DOWN_AFTER and all(v is None for v in wan1_r)
+                and len(wan2_r) == DOWN_AFTER and all(v is None for v in wan2_r)
+            )
+            wake_http = st.http_enabled and anchors_down and not prev_anchors_down
+            prev_anchors_down = anchors_down
             if mode != st.mode:
                 st.mode, st.since = mode, now
                 st.detail = f"route={st.route_dev or '-'} gw={st.dev or '-'}/{st.gw or '-'}"
@@ -496,10 +633,12 @@ def clock(st, stop):
             for name in st.ts:
                 st.baseline[name] = median(
                     v for ts, v in list(st.ts[name]) if now - ts <= 3600)
+        if wake_http:
+            st.http_wake.set()
         if mode_log:
             log(mode_log)
 
-        if now - last_persist >= 10:
+        if now - last_persist >= PERSIST_EVERY:
             last_persist = now
             persist(st)
         stop.wait(1)
@@ -516,6 +655,7 @@ def start_threads(st, stop, use_http=True):
         threads.append(threading.Thread(target=dns_probe, args=(st, stop), daemon=True))
     for t in threads:
         t.start()
+    return threads
 
 
 def load_history(st):
@@ -523,9 +663,25 @@ def load_history(st):
         data = json.loads(HIST.read_text())
     except (OSError, ValueError):
         return
+    if not isinstance(data, dict):
+        return
     with st.lock:
         for name in NAMES:
-            st.minutes[name] = {int(m): v for m, v in (data.get(name) or {}).items()}
+            raw = data.get(name)
+            if not isinstance(raw, dict):
+                continue
+            loaded = {}
+            for m, v in raw.items():
+                try:
+                    minute = int(m)
+                except (TypeError, ValueError):
+                    continue
+                if (not isinstance(v, list) or len(v) != 3
+                        or not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)
+                        or v[1] < 0 or v[2] < 0):
+                    continue
+                loaded[minute] = v
+            st.minutes[name] = loaded
 
 
 def bucketize(points, now, window, cols):
@@ -583,7 +739,7 @@ def series_for(st, name):
 def points_for(st, name, now, window):
     if name in st.ts or window < 86400:
         return list(series_for(st, name))
-    return [(m, (v[0] / v[1]) if v[1] else None)
+    return [(m, None if v[2] > 0 else (v[0] / v[1] if v[1] > 0 else None))
             for m, v in sorted(st.minutes[name].items()) if now - m <= 86400]
 
 
@@ -737,7 +893,7 @@ def draw(scr, st, zoom, ascii_mode, help_on):
     scr.refresh()
 
 
-def action_key(st, key, zoom, help_on):
+def action_key(st, key, zoom, help_on, ascii_mode=False):
     if key in (ord("q"), ord("Q"), 27):
         return False
     if key in (ord("1"), ord("2"), ord("3")):
@@ -750,20 +906,29 @@ def action_key(st, key, zoom, help_on):
     elif key == ord("?"):
         help_on = not help_on
     elif key == ord("t"):
-        st.set_note("throughput test running (10 MB)...")
-        threading.Thread(target=throughput, args=(st,), daemon=True).start()
+        if st.try_start_throughput():
+            st.set_note("throughput test running (10 MB)...")
+            threading.Thread(target=throughput, args=(st, ascii_mode), daemon=True).start()
     elif key == ord("s"):
-        st.set_note("tailscale path check running...")
-        threading.Thread(target=ts_ping, args=(st,), daemon=True).start()
+        if st.try_start_ts_ping():
+            st.set_note("tailscale path check running...")
+            threading.Thread(target=ts_ping, args=(st,), daemon=True).start()
     return zoom, help_on
 
 
-def throughput(st):
+def throughput(st, ascii_mode=False):
+    conn = None
     try:
         conn = http.client.HTTPSConnection("speed.cloudflare.com", timeout=60)
-        t0 = time.time()
+        t0 = time.monotonic()
         conn.request("GET", "/__down?bytes=10000000")
         resp = conn.getresponse()
+        if resp.status != 200:
+            note = f"throughput failed: HTTP {resp.status}"
+            st.set_note(note, ttl=NOTE_TTL)
+            log(note)
+            return
+        fill, empty = ("#", "-") if ascii_mode else ("█", "░")
         size = 0
         total = 10000000
         while True:
@@ -772,26 +937,36 @@ def throughput(st):
                 break
             size += len(chunk)
             frac = min(size / total, 1.0)
-            bar = "█" * int(frac * 20) + "░" * (20 - int(frac * 20))
+            bar = fill * int(frac * 20) + empty * (20 - int(frac * 20))
             st.set_note(f"throughput [{bar}] {100 * frac:.0f}%")
-        elapsed = time.time() - t0
+        elapsed = max(time.monotonic() - t0, 1e-6)
         note = f"throughput {size * 8 / elapsed / 1e6:.1f} Mbps ({size / 1e6:.1f} MB in {elapsed:.1f}s)"
-        st.set_note(note)
+        st.set_note(note, ttl=NOTE_TTL)
         log(note)
     except (OSError, http.client.HTTPException) as exc:
-        st.set_note(f"throughput failed: {exc}")
+        st.set_note(f"throughput failed: {exc}", ttl=NOTE_TTL)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        st.finish_throughput()
 
 
 def ts_ping(st):
-    name = st.get_ts_exit()
-    if not name:
-        st.set_note("no tailscale exit node in use")
-        return
-    out = run([TS_BIN, "ping", "-c", "3", name], timeout=20)
-    lines = [line for line in out.strip().splitlines() if line]
-    note = lines[-1][:200] if lines else "no reply"
-    st.set_note(note)
-    log(f"ts ping {name}: {note}")
+    try:
+        name = st.get_ts_exit()
+        if not name:
+            st.set_note("no tailscale exit node in use", ttl=NOTE_TTL)
+            return
+        out = run([TS_BIN, "ping", "-c", "3", name], timeout=20)
+        lines = [line for line in out.strip().splitlines() if line]
+        note = lines[-1][:200] if lines else "no reply"
+        st.set_note(note, ttl=NOTE_TTL)
+        log(f"ts ping {name}: {note}")
+    finally:
+        st.finish_ts_ping()
 
 
 def curses_main(st, stop, zoom, ascii_mode):
@@ -813,7 +988,7 @@ def curses_main(st, stop, zoom, ascii_mode):
             draw(scr, st, z, ascii_mode, help_on)
             key = scr.getch()
             while key != -1:
-                result = action_key(st, key, z, help_on)
+                result = action_key(st, key, z, help_on, ascii_mode)
                 if result is False:
                     return
                 z, help_on = result
@@ -835,7 +1010,7 @@ def headless(st, stop):
         if mode != seen:
             print(line, flush=True)
             seen = mode
-        time.sleep(0.5)
+        stop.wait(0.5)
 
 
 def snapshot(use_http):
@@ -928,6 +1103,51 @@ def selftest():
     snap = st_net.snapshot_for_draw(now + 5, 0)
     assert snap["detail"] == "route=utun1 gw=en7/192.168.0.1"
     assert snap["points"]["lan"] is not st_net.series["lan"]
+    # incremental minute aggregation, atomic persist, validation, 24h loss
+    import tempfile
+    global HIST
+    orig_hist = HIST
+    with tempfile.TemporaryDirectory() as td:
+        HIST = Path(td) / "history.json"
+        try:
+            st_h = State()
+            m0 = int(time.time() // 60) * 60 - 180
+            for i in range(60):
+                st_h.record_sample("dns", m0 + i * 0.5, 10.0)
+            st_h.record_sample("dns", m0 + 30, "gap")
+            st_h.record_sample("dns", m0 + 31, "gw")
+            # roll m0 completely out of the maxlen=120 ring
+            for i in range(125):
+                st_h.record_sample("dns", m0 + 60 + i * 0.4, 20.0)
+            assert st_h.minutes["dns"][m0] == [600.0, 60, 0]
+            persist(st_h)
+            assert HIST.exists() and st_h.last_payload is not None
+            # partial loss marks the minute lost (None) in 24h zoom
+            m_loss = m0 + 120
+            st_h.record_sample("lan", m_loss, 5.0)
+            st_h.record_sample("lan", m_loss + 1, None)
+            pts_24h = dict(points_for(st_h, "lan", m_loss + 10, 86400))
+            assert pts_24h[m_loss] is None
+            pts_ok = dict(points_for(st_h, "dns", m_loss + 10, 86400))
+            assert pts_ok[m0] == 10.0
+            # load_history skips malformed entries
+            HIST.write_text(json.dumps({
+                "dns": {
+                    str(m0): [600.0, 60, 0],
+                    "bad": [1.0, 1, 0],
+                    str(m0 + 60): [1.0, 1],
+                    str(m0 + 120): [True, 1, 0],
+                    str(m0 + 180): [1.0, -1, 0],
+                    str(m0 + 240): [1.0, 0, -1],
+                },
+                "lan": "not-a-dict",
+            }))
+            st_load = State()
+            load_history(st_load)
+            assert st_load.minutes["dns"] == {m0: [600.0, 60, 0]}
+            assert st_load.minutes["lan"] == {}
+        finally:
+            HIST = orig_hist
     print("selftest ok")
 
 
@@ -951,9 +1171,22 @@ def main():
     st.detail = f"route={st.route_dev or '-'} gw={st.dev or '-'}/{st.gw or '-'}"
     st.mode = compute_mode(st)
     stop = threading.Event()
+    threads = []
+
+    def on_signal(signum, frame):
+        first = not stop.is_set()
+        stop.set()
+        if first:
+            raise KeyboardInterrupt
+
+    for sig_name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            signal.signal(sig, on_signal)
+
     headless_mode = args.quiet or not sys.stdout.isatty()
     try:
-        start_threads(st, stop, use_http=not args.no_http)
+        threads = start_threads(st, stop, use_http=not args.no_http)
         if headless_mode:
             headless(st, stop)
         else:
@@ -962,6 +1195,14 @@ def main():
         pass
     finally:
         stop.set()
+        for proc in st.pop_all_procs():
+            kill(proc)
+        deadline = time.monotonic() + 1.5
+        for t in threads:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            t.join(timeout=min(0.3, rem))
         for proc in st.pop_all_procs():
             kill(proc)
         persist(st)
