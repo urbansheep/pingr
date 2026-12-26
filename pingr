@@ -6,11 +6,13 @@ sockets to scripts, and mtr would need root. The pingers are restarted whenever 
 default route or the router changes, so nothing goes stale after a network switch.
 """
 import argparse
+import concurrent.futures
 import curses
 import http.client
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import ssl
@@ -41,11 +43,14 @@ MAXLEN = {"lan": 3600, "wan1": 3600, "wan2": 3600, "dns": 120,
 DOWN_AFTER = 3          # consecutive losses before a target counts as down
 RESOLVE_EVERY = 5       # seconds between network parameter reads
 PERSIST_EVERY = 60      # seconds between history writes
+BASELINE_EVERY = 15     # seconds between hourly baseline median refreshes
 CONFIRM = 2             # identical reads needed before adopting a changed gateway
 TS_EVERY = 10           # seconds between ts-host probe rounds
+TS_ABSENT_WAIT = 60     # seconds between checks when Tailscale CLI is absent
 TS_LEN = 120            # samples kept per ts host (20 min at 10 s)
 TS_MAX = 8              # ts hosts probed and shown at most
 NOTE_TTL = 60           # seconds before finished status notes clear
+TUNNEL_PREFIXES = ("utun", "ppp", "ipsec", "tun", "tap")
 
 
 _LOG_LOCK = threading.Lock()
@@ -78,20 +83,60 @@ def hardware_devices():
     return re.findall(r"Device: (\S+)", run(["networksetup", "-listallhardwareports"]))
 
 
+def parse_nwi_ipv4(text):
+    """Extract [(dev, ipv4)] from the IPv4 section of `scutil --nwi`."""
+    out = []
+    in_ipv4 = False
+    cur_dev = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == "IPv4 network interface information":
+            in_ipv4 = True
+            cur_dev = None
+            continue
+        if not in_ipv4:
+            continue
+        if (stripped.startswith("IPv6 network interface information")
+                or stripped.startswith("Network interfaces:")):
+            break
+        m = re.match(r"^\s*(\S+)\s*:\s*flags\b", line)
+        if m:
+            dev = m.group(1)
+            cur_dev = None if dev == "REACH" else dev
+            continue
+        if cur_dev:
+            m = re.match(r"^\s*address\s*:\s*(\S+)", line)
+            if m:
+                out.append((cur_dev, m.group(1)))
+                cur_dev = None
+    return out
+
+
 def resolve():
-    """(gateway device, router, default-route device). Falls back to any port with both,
-    because the default route often points at a tunnel that has no router of its own."""
-    route_dev = re.search(r"interface:\s*(\S+)", run(["route", "-n", "get", "default"]))
-    route_dev = route_dev.group(1) if route_dev else None
-    if route_dev:
+    """(gateway device, router, default-route device, ip). Uses scutil --nwi when the
+    default route points at a tunnel, falling back to hardware ports."""
+    m = re.search(r"interface:\s*(\S+)", run(["route", "-n", "get", "default"]))
+    route_dev = m.group(1) if m else None
+    if route_dev and not route_dev.startswith(TUNNEL_PREFIXES):
         gw = run(["ipconfig", "getoption", route_dev, "router"]).strip()
         if gw:
-            return route_dev, gw, route_dev
-    for cand in hardware_devices():
+            ip = run(["ipconfig", "getifaddr", route_dev]).strip()
+            return route_dev, gw, route_dev, ip
+    for cand, ip in parse_nwi_ipv4(run(["scutil", "--nwi"])):
+        if cand.startswith(TUNNEL_PREFIXES):
+            continue
         gw = run(["ipconfig", "getoption", cand, "router"]).strip()
-        if gw and run(["ipconfig", "getifaddr", cand]).strip():
-            return cand, gw, route_dev
-    return None, None, route_dev
+        if gw:
+            return cand, gw, route_dev, ip
+    for cand in hardware_devices():
+        if cand.startswith(TUNNEL_PREFIXES):
+            continue
+        gw = run(["ipconfig", "getoption", cand, "router"]).strip()
+        if gw:
+            ip = run(["ipconfig", "getifaddr", cand]).strip()
+            if ip:
+                return cand, gw, route_dev, ip
+    return None, None, route_dev, ""
 
 
 class State:
@@ -116,6 +161,7 @@ class State:
         self.ts = {}  # hostname -> deque[(ts, rtt | None)], online peers only
         self.last_tick = time.time()
         self.last_payload = None
+        self.resolve_wake = threading.Event()
 
     def _append_sample(self, name, ts, value):
         self.series[name].append((ts, value))
@@ -274,13 +320,7 @@ class State:
             for name in ts_names:
                 stats[name] = row_stats(self, name, now, 300)
                 points[name] = points_for(self, name, now, window)
-            worst = max(
-                names,
-                key=lambda n: (
-                    stats[n][1],
-                    sum(1 for v in list(self.series[n])[-60:] if v is not None),
-                ),
-            )
+            worst = select_worst(stats, names)
             alt_points = {
                 other: points_for(self, worst, now, ZOOMS[other][0])
                 for other in range(3) if other != zoom
@@ -514,6 +554,13 @@ def dns_probe(st, stop):
         stop.wait(30)
 
 
+def ts_bin():
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    return TS_BIN if os.path.isfile(TS_BIN) and os.access(TS_BIN, os.X_OK) else None
+
+
 def ts_probe(st, stop):
     # shortcut: ICMP to the tailnet IPv4, one -c 1 per host per round; DERP paths
     # can take >1 s, hence the generous wait. Immediate status read on start.
@@ -521,15 +568,31 @@ def ts_probe(st, stop):
         if st.is_paused():
             stop.wait(0.5)
             continue
+        bin_path = ts_bin()
+        if bin_path is None:
+            st.set_ts_exit(None)
+            st.sync_ts_peers([])
+            stop.wait(TS_ABSENT_WAIT)
+            continue
         started = time.time()
-        peers = ts_online()[:TS_MAX]
+        exit_node, peers = ts_status(bin_path)
+        st.set_ts_exit(exit_node)
         st.sync_ts_peers([n for n, _ in peers])
-        for name, addr in peers:
-            if st.is_paused():
-                break
-            out = run([PING, "-c", "1", "-W", "1500", addr], timeout=4)
+
+        def _ping_peer(name, addr):
+            if stop.is_set() or st.is_paused():
+                return
+            out = run([PING, "-n", "-c", "1", "-W", "1500", addr], timeout=4)
+            if stop.is_set() or st.is_paused():
+                return
             m = re.search(r"time=([\d.]+)", out)
             st.record_ts(name, time.time(), float(m.group(1)) if m else None)
+
+        if peers and not (stop.is_set() or st.is_paused()):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(peers))) as pool:
+                futures = [pool.submit(_ping_peer, name, addr) for name, addr in peers]
+                for fut in futures:
+                    fut.result()
         stop.wait(max(1.0, TS_EVERY - (time.time() - started)))
 
 
@@ -556,61 +619,88 @@ def persist(st):
 
 
 def online_peers(data):
-    """[(hostname, ipv4)] of online peers. ICMP here is v4-only, so ignore v6-only peers."""
-    out = []
+    """[(display_name, ipv4)] of online peers. ICMP here is v4-only, so ignore v6-only peers."""
+    raw = []
     for peer in (data.get("Peer") or {}).values():
         ipv4 = next((ip for ip in (peer.get("TailscaleIPs") or []) if ":" not in ip), None)
-        if peer.get("Online") and peer.get("HostName") and ipv4:
-            out.append((peer["HostName"], ipv4))
+        if not (peer.get("Online") and ipv4):
+            continue
+        dns = peer.get("DNSName")
+        base = dns.split(".", 1)[0] if dns else peer.get("HostName")
+        if base:
+            raw.append((base, ipv4))
+    raw.sort()
+    counts = {}
+    for base, _ in raw:
+        counts[base] = counts.get(base, 0) + 1
+    candidates = [
+        (f"{base}-{ipv4.rsplit('.', 1)[-1]}" if counts[base] > 1 else base, ipv4)
+        for base, ipv4 in raw
+    ]
+    cand_counts = {}
+    for name, _ in candidates:
+        cand_counts[name] = cand_counts.get(name, 0) + 1
+    taken = set()
+    seen = {}
+    out = []
+    for name, ipv4 in candidates:
+        if cand_counts[name] > 1 or name in taken:
+            idx = seen.get(name, 0) + 1
+            while f"{name}-{idx}" in taken:
+                idx += 1
+            seen[name] = idx
+            final = f"{name}-{idx}"
+        else:
+            final = name
+        taken.add(final)
+        out.append((final, ipv4))
     return sorted(out)
 
 
-def ts_online():
-    raw = run([TS_BIN, "status", "--json"], timeout=5)
-    try:
-        return online_peers(json.loads(raw)) if raw else []
-    except (ValueError, AttributeError):
-        return []
-
-
-def ts_exit_node():
-    raw = run([TS_BIN, "status", "--json"], timeout=5)
+def ts_status(bin_path):
+    """Single `tailscale status --json` call -> (exit_node_name, online_peers[:TS_MAX])."""
+    raw = run([bin_path, "status", "--json"], timeout=5)
     if not raw:
-        return None
+        return None, []
     try:
         data = json.loads(raw)
+        exit_node = None
         node = (data.get("ExitNodeStatus") or {}).get("ID")
         if node:
             for peer in (data.get("Peer") or {}).values():
                 if peer.get("ID") == node:
-                    return peer.get("HostName")
+                    exit_node = peer.get("HostName")
+                    break
+        return exit_node, online_peers(data)[:TS_MAX]
     except (ValueError, AttributeError):
-        pass
-    return None
+        return None, []
+
+
+def resolver(st, stop):
+    while not stop.is_set():
+        dev, gw, route_dev, ip = resolve()
+        net_log = st.update_network(dev, gw, route_dev, ip, time.time())
+        if net_log:
+            log(net_log)
+        deadline = time.time() + RESOLVE_EVERY
+        while not stop.is_set():
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            if st.resolve_wake.wait(min(0.5, remaining)):
+                st.resolve_wake.clear()
+                break
 
 
 def clock(st, stop):
-    last_resolve = 0.0
     last_persist = 0.0
-    last_ts = 0.0
+    last_baseline = 0.0
     prev_anchors_down = False
     while not stop.is_set():
         now = time.time()
         gap = st.check_gap(now)
         if gap > 0:
             log(f"gap {gap:.0f}s (sleep/suspend)")
-
-        if now - last_resolve >= RESOLVE_EVERY:
-            last_resolve = now
-            dev, gw, route_dev = resolve()
-            ip = run(["ipconfig", "getifaddr", dev]).strip() if dev else ""
-            net_log = st.update_network(dev, gw, route_dev, ip, now)
-            if net_log:
-                log(net_log)
-
-        if now - last_ts >= 30:
-            last_ts = now
-            st.set_ts_exit(ts_exit_node())
 
         mode_log = None
         with st.lock:
@@ -627,16 +717,28 @@ def clock(st, stop):
                 st.mode, st.since = mode, now
                 st.detail = f"route={st.route_dev or '-'} gw={st.dev or '-'}/{st.gw or '-'}"
                 mode_log = f"state {mode} ({st.detail})"
-            for name in NAMES:
-                st.baseline[name] = median(
-                    v for ts, v in list(st.series[name]) if now - ts <= 3600)
-            for name in st.ts:
-                st.baseline[name] = median(
-                    v for ts, v in list(st.ts[name]) if now - ts <= 3600)
         if wake_http:
             st.http_wake.set()
         if mode_log:
             log(mode_log)
+
+        if now - last_baseline >= BASELINE_EVERY:
+            last_baseline = now
+            with st.lock:
+                series_snap = {n: list(st.series[n]) for n in NAMES}
+                ts_snap = {n: list(v) for n, v in st.ts.items()}
+            new_base = {
+                n: median(v for ts, v in pts if now - ts <= 3600)
+                for n, pts in series_snap.items()
+            }
+            for n, pts in ts_snap.items():
+                new_base[n] = median(v for ts, v in pts if now - ts <= 3600)
+            with st.lock:
+                for n in NAMES:
+                    st.baseline[n] = new_base[n]
+                for n in st.ts:
+                    if n in new_base:
+                        st.baseline[n] = new_base[n]
 
         if now - last_persist >= PERSIST_EVERY:
             last_persist = now
@@ -647,7 +749,10 @@ def clock(st, stop):
 def start_threads(st, stop, use_http=True):
     st.http_enabled = use_http
     load_history(st)
-    threads = [threading.Thread(target=clock, args=(st, stop), daemon=True)]
+    threads = [
+        threading.Thread(target=clock, args=(st, stop), daemon=True),
+        threading.Thread(target=resolver, args=(st, stop), daemon=True),
+    ]
     threads += [threading.Thread(target=pinger, args=(n, st, stop), daemon=True) for n in HOPS]
     threads.append(threading.Thread(target=ts_probe, args=(st, stop), daemon=True))
     if use_http:
@@ -684,9 +789,23 @@ def load_history(st):
             st.minutes[name] = loaded
 
 
+def select_worst(stats_map, names):
+    """Pick the worst target by (loss, severity, latency); unsampled rows rank last."""
+    def rank(name):
+        current, loss, _ = stats_map[name]
+        if loss == 0.0 and current is None:
+            return (-1.0, -1, -1.0)
+        if isinstance(current, (int, float)):
+            return (loss, severity(current, cls_of(name)), current)
+        return (loss, -1, -1.0)
+    return max(names, key=rank)
+
+
 def bucketize(points, now, window, cols):
-    """(median, peak, lost) per time bucket: colour follows the typical value, a peak above
+    """(value, peak) per time bucket: colour follows the typical value, a peak above
     the red threshold still turns that dot red, so spikes are not averaged away."""
+    if cols <= 0 or window <= 0:
+        return []
     start = now - window
     acc = [([], None, False, None) for _ in range(cols)]
     for ts, value in points:
@@ -704,16 +823,16 @@ def bucketize(points, now, window, cols):
     out = []
     for values, peak, lost, mark in acc:
         if mark:
-            out.append((mark, None, None))
+            out.append((mark, None))
         elif lost:
-            out.append((None, peak, None))
+            out.append((None, peak))
         elif values:
             values.sort()
             mid = len(values) // 2
             med = values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
-            out.append((med, peak, None))
+            out.append((med, peak))
         else:
-            out.append(("", None, None))
+            out.append(("", None))
     return out
 
 
@@ -747,9 +866,11 @@ def fmt_ms(value):
     return "-" if not isinstance(value, (int, float)) else f"{value:.0f}ms"
 
 
-def sparkline(scr, y, x, points, cls, now, window, cols, ascii_mode):
+def sparkline(scr, y, x, points, cls, now, window, cols, ascii_mode, width):
+    if cols <= 0 or x >= width - 1:
+        return
     glyphs = ASCII_GLYPHS if ascii_mode else GLYPHS
-    for i, (value, peak, _) in enumerate(
+    for i, (value, peak) in enumerate(
             bucketize(points, now, window, cols)):
         if value == "gw":
             ch, pair = ("|" if ascii_mode else "\u2502"), 5
@@ -764,7 +885,7 @@ def sparkline(scr, y, x, points, cls, now, window, cols, ascii_mode):
             if peak is not None and peak > BINS[cls][2]:
                 sev = 3
             ch, pair = glyphs[sev], sev + 1
-        if x + i < scr.getmaxyx()[1]:
+        if x + i < width - 1:
             scr.addnstr(y, x + i, ch, 1, curses.color_pair(pair) | (curses.A_BOLD if pair == 4 else 0))
 
 
@@ -780,129 +901,144 @@ def row_stats(st, name, now, window=None):
 
 
 def draw(scr, st, zoom, ascii_mode, help_on):
-    scr.erase()
-    height, width = scr.getmaxyx()
-    if height < 10 or width < 40:
-        scr.addnstr(0, 0, "pingr: terminal too small (need 40x10)", width - 1)
-        scr.refresh()
-        return
-    now = time.time()
-    snap = st.snapshot_for_draw(now, zoom)
-    mode, since, detail = snap["mode"], snap["since"], snap["detail"]
-    dev, gw, ip = snap["dev"], snap["gw"], snap["ip"]
-    ts_exit, route_dev = snap["ts_exit"], snap["route_dev"]
-    note, paused = snap["note"], snap["paused"]
-    names, ts_names = snap["names"], snap["ts_names"]
-    stats, pts = snap["stats"], snap["points"]
-    worst, alt_pts = snap["worst"], snap["alt_points"]
+    try:
+        scr.erase()
+        height, width = scr.getmaxyx()
+        if height < 10 or width < 40:
+            if width - 1 > 0:
+                scr.addnstr(0, 0, "pingr: terminal too small (need 40x10)", width - 1)
+            scr.refresh()
+            return
+        now = time.time()
+        snap = st.snapshot_for_draw(now, zoom)
+        mode, since, detail = snap["mode"], snap["since"], snap["detail"]
+        dev, gw, ip = snap["dev"], snap["gw"], snap["ip"]
+        ts_exit, route_dev = snap["ts_exit"], snap["route_dev"]
+        note, paused = snap["note"], snap["paused"]
+        names, ts_names = snap["names"], snap["ts_names"]
+        stats, pts = snap["stats"], snap["points"]
+        worst, alt_pts = snap["worst"], snap["alt_points"]
 
-    header = f"pingr {time.strftime('%H:%M:%S')}  {dev or '-'} {ip or '-'}  gw {gw or '-'}"
-    if route_dev:
-        header += f"  route {route_dev}"
-    if ts_exit:
-        header += f"  ts exit {ts_exit}"
-    scr.addnstr(0, 0, header, width - 1, curses.A_BOLD)
+        header = f"pingr {time.strftime('%H:%M:%S')}  {dev or '-'} {ip or '-'}  gw {gw or '-'}"
+        if route_dev:
+            header += f"  route {route_dev}"
+        if ts_exit:
+            header += f"  ts exit {ts_exit}"
+        scr.addnstr(0, 0, header, width - 1, curses.A_BOLD)
 
-    if mode == "ok":
-        text, pair = f"ok  {detail}", 1
-    else:
-        text = (f"{mode} since {time.strftime('%H:%M:%S', time.localtime(since))} "
-                f"({int(now - since)}s) - {detail}")
-        pair = 4
-    scr.addnstr(1, 0, text, width - 1, curses.color_pair(pair))
+        if mode == "ok":
+            text, pair = f"ok  {detail}", 1
+        else:
+            text = (f"{mode} since {time.strftime('%H:%M:%S', time.localtime(since))} "
+                    f"({int(now - since)}s) - {detail}")
+            pair = 4
+        scr.addnstr(1, 0, text, width - 1, curses.color_pair(pair))
 
-    labels = {"lan": "lan", "wan1": "wan1", "wan2": "wan2", "dns": "dns",
-              "gstatic": "http1", "cloudflare": "http2"}
-    graph_x = 46
-    cols = max(8, width - graph_x - 1)
-    y = 3
-    for name in names:
-        current, loss, delta = stats[name]
-        addr = (gw or "-") if name == "lan" else (
-            DNS_HOST if name == "dns" else (ADDR.get(name) or HTTP[name][0]))
-        delta_text = "" if delta is None else f"{delta:+.0f}ms"
-        meta = f"{labels[name]:<6}{addr[:16]:<16}{fmt_ms(current):>7}{delta_text:>8}{loss:>5.0f}%  "
-        scr.addnstr(y, 0, meta, graph_x - 1)
-        sparkline(scr, y, graph_x, pts[name], cls_of(name), now, ZOOMS[zoom][0], cols, ascii_mode)
-        y += 1
+        bottom = height - 2          # legend line; status and help sit directly above it
+        if note:
+            bottom -= 1
+            if bottom >= 0:
+                scr.addnstr(bottom, 0, note[:width - 1], width - 1, curses.color_pair(5))
+        if help_on:
+            bottom -= 1
+            if bottom >= 0:
+                scr.addnstr(bottom, 0, "1/2/3 zoom: 10m/s = per second, 1h/m = per minute, "
+                                       "24h/h = per hour.  x = lost, | = network changed, "
+                                       "~ = sleep gap", width - 1)
 
-    if ts_names and y <= height - 7:
-        y += 1
-        scr.addnstr(y, 0, f"ts online {len(ts_names)}", width - 1, curses.A_DIM)
-        y += 1
-        for name in ts_names:
-            if y >= height - 3:
+        labels = {"lan": "lan", "wan1": "wan1", "wan2": "wan2", "dns": "dns",
+                  "gstatic": "http1", "cloudflare": "http2"}
+        graph_x = 46
+        meta_w = min(graph_x - 1, width - 1)
+        cols = max(0, width - graph_x - 1)
+        y = 3
+        for name in names:
+            if y >= bottom:
                 break
             current, loss, delta = stats[name]
+            addr = (gw or "-") if name == "lan" else (
+                DNS_HOST if name == "dns" else (ADDR.get(name) or HTTP[name][0]))
             delta_text = "" if delta is None else f"{delta:+.0f}ms"
-            meta = (f"{'ts':<6}{name[:16]:<16}{fmt_ms(current):>7}"
-                    f"{delta_text:>8}{loss:>5.0f}%  ")
-            scr.addnstr(y, 0, meta, graph_x - 1)
-            sparkline(scr, y, graph_x, pts[name], cls_of(name), now, ZOOMS[zoom][0], cols, ascii_mode)
+            meta = f"{labels[name]:<6}{addr[:16]:<16}{fmt_ms(current):>7}{delta_text:>8}{loss:>5.0f}%  "
+            scr.addnstr(y, 0, meta, meta_w)
+            if cols > 0 and graph_x < width - 1:
+                sparkline(scr, y, graph_x, pts[name], cls_of(name), now, ZOOMS[zoom][0], cols, ascii_mode, width)
             y += 1
 
-    bottom = height - 2          # legend line; status and help sit directly above it
-    if note:
-        bottom -= 1
-        scr.addnstr(bottom, 0, note[:width - 1], width - 1, curses.color_pair(5))
-    if help_on:
-        bottom -= 1
-        scr.addnstr(bottom, 0, "1/2/3 zoom: 10m/s = per second, 1h/m = per minute, "
-                               "24h/h = per hour.  x = lost, | = network changed, "
-                               "~ = sleep gap", width - 1)
+        if ts_names and y + 2 < bottom:
+            y += 1
+            scr.addnstr(y, 0, f"ts online {len(ts_names)}", width - 1, curses.A_DIM)
+            y += 1
+            for name in ts_names:
+                if y >= bottom:
+                    break
+                current, loss, delta = stats[name]
+                delta_text = "" if delta is None else f"{delta:+.0f}ms"
+                meta = (f"{'ts':<6}{name[:16]:<16}{fmt_ms(current):>7}"
+                        f"{delta_text:>8}{loss:>5.0f}%  ")
+                scr.addnstr(y, 0, meta, meta_w)
+                if cols > 0 and graph_x < width - 1:
+                    sparkline(scr, y, graph_x, pts[name], cls_of(name), now, ZOOMS[zoom][0], cols, ascii_mode, width)
+                y += 1
 
-    alt_y = max(y + 1, bottom - 3)
-    if bottom >= y + 4:
-        for i, other in enumerate([i for i in range(3) if i != zoom]):
-            row = alt_y + i
-            scr.addnstr(row, 0, f"{ZOOMS[other][1]:<6}{labels[worst]:>6} ",
-                        graph_x - 1, curses.A_DIM)
-            sparkline(scr, row, graph_x, alt_pts[other], cls_of(worst),
-                      now, ZOOMS[other][0], min(cols, 60), ascii_mode)
+        if bottom >= y + 3:
+            alt_y = max(y + 1, bottom - 2)
+            for i, other in enumerate([i for i in range(3) if i != zoom]):
+                row = alt_y + i
+                scr.addnstr(row, 0, f"{ZOOMS[other][1]:<6}{labels[worst]:>6} ",
+                            meta_w, curses.A_DIM)
+                if cols > 0 and graph_x < width - 1:
+                    sparkline(scr, row, graph_x, alt_pts[other], cls_of(worst),
+                              now, ZOOMS[other][0], min(cols, 60), ascii_mode, width)
 
-    g = ASCII_GLYPHS if ascii_mode else GLYPHS
-    bar = "|" if ascii_mode else "│"
-    # same pairs as the graph: green/yellow/magenta/red glyphs, bold red x, cyan markers
-    segs = [(g[0] + " ", 1), (g[1] + " ", 2), (g[2] + " ", 3), (g[3] + " ", 4),
-            ("latency low-high   ", 0), ("x lost   ", 4),
-            (bar + " network change   ~ sleep gap", 5)]
-    x = 0
-    for text, pair in segs:
-        attr = curses.A_DIM if pair == 0 else curses.color_pair(pair)
-        if pair == 4:
-            attr |= curses.A_BOLD
-        if x < width - 1:
-            scr.addnstr(height - 2, x, text, width - 1 - x, attr)
-        x += len(text)
+        g = ASCII_GLYPHS if ascii_mode else GLYPHS
+        bar = "|" if ascii_mode else "│"
+        # same pairs as the graph: green/yellow/magenta/red glyphs, bold red x, cyan markers
+        segs = [(g[0] + " ", 1), (g[1] + " ", 2), (g[2] + " ", 3), (g[3] + " ", 4),
+                ("latency low-high   ", 0), ("x lost   ", 4),
+                (bar + " network change   ~ sleep gap", 5)]
+        x = 0
+        for text, pair in segs:
+            attr = curses.A_DIM if pair == 0 else curses.color_pair(pair)
+            if pair == 4:
+                attr |= curses.A_BOLD
+            if x < width - 1:
+                scr.addnstr(height - 2, x, text, width - 1 - x, attr)
+            x += len(text)
 
-    x = 0
-    if paused:
-        scr.addnstr(height - 1, 0, "paused  ", width - 1,
-                    curses.color_pair(2) | curses.A_BOLD)
-        x = len("paused  ")
-    for key, label in (("1 2 3", " zoom  "), ("t", " throughput  "), ("s", " ts-path  "),
-                       ("p", " pause  "), ("r", " re-resolve  "), ("?", " help  "),
-                       ("q", " quit")):
-        if x >= width - 1:
-            break
-        scr.addnstr(height - 1, x, key, width - 1 - x, curses.color_pair(5) | curses.A_BOLD)
-        x += len(key)
-        if x < width - 1:
-            scr.addnstr(height - 1, x, label, width - 1 - x, curses.A_DIM)
-        x += len(label)
-    scr.refresh()
+        x = 0
+        if paused:
+            scr.addnstr(height - 1, 0, "paused  ", width - 1,
+                        curses.color_pair(2) | curses.A_BOLD)
+            x = len("paused  ")
+        for key, label in (("1 2 3", " zoom  "), ("t", " throughput  "), ("s", " ts-path  "),
+                           ("p", " pause  "), ("r", " re-resolve  "), ("?", " help  "),
+                           ("q", " quit")):
+            if x >= width - 1:
+                break
+            scr.addnstr(height - 1, x, key, width - 1 - x, curses.color_pair(5) | curses.A_BOLD)
+            x += len(key)
+            if x < width - 1:
+                scr.addnstr(height - 1, x, label, width - 1 - x, curses.A_DIM)
+            x += len(label)
+        scr.refresh()
+    except curses.error:
+        pass
 
 
 def action_key(st, key, zoom, help_on, ascii_mode=False):
-    if key in (ord("q"), ord("Q"), 27):
+    if key in (ord("q"), ord("Q")):
         return False
-    if key in (ord("1"), ord("2"), ord("3")):
+    if key == 27:
+        st.set_note("")
+    elif key in (ord("1"), ord("2"), ord("3")):
         zoom = key - ord("1")
     elif key == ord("p"):
         paused = st.toggle_pause()
         log("paused" if paused else "resumed")
     elif key == ord("r"):
         st.bump_gen(reset_pending=True)
+        st.resolve_wake.set()
     elif key == ord("?"):
         help_on = not help_on
     elif key == ord("t"):
@@ -972,13 +1108,17 @@ def ts_ping(st):
 def curses_main(st, stop, zoom, ascii_mode):
     def loop(scr):
         curses.curs_set(0)
-        scr.nodelay(True)
+        if hasattr(curses, "set_escdelay"):
+            try:
+                curses.set_escdelay(25)
+            except curses.error:
+                pass
         try:
             curses.start_color()
             curses.use_default_colors()
             for pair, colour in ((1, curses.COLOR_GREEN), (2, curses.COLOR_YELLOW),
                                  (3, curses.COLOR_MAGENTA), (4, curses.COLOR_RED),
-                                 (5, curses.COLOR_CYAN), (6, curses.COLOR_BLUE)):
+                                 (5, curses.COLOR_CYAN)):
                 curses.init_pair(pair, colour, -1)
         except curses.error:
             pass
@@ -986,14 +1126,18 @@ def curses_main(st, stop, zoom, ascii_mode):
         z = zoom
         while not stop.is_set():
             draw(scr, st, z, ascii_mode, help_on)
+            scr.timeout(200 if getattr(st, "throughput_running", False) else 1000)
             key = scr.getch()
+            if key == curses.KEY_RESIZE:
+                continue
             while key != -1:
-                result = action_key(st, key, z, help_on, ascii_mode)
-                if result is False:
-                    return
-                z, help_on = result
+                if key != curses.KEY_RESIZE:
+                    result = action_key(st, key, z, help_on, ascii_mode)
+                    if result is False:
+                        return
+                    z, help_on = result
+                scr.timeout(0)
                 key = scr.getch()
-            time.sleep(0.2)
 
     try:
         curses.wrapper(loop)
@@ -1014,7 +1158,7 @@ def headless(st, stop):
 
 
 def snapshot(use_http):
-    dev, gw, route_dev = resolve()
+    dev, gw, route_dev, _ = resolve()
     rows = [("lan", gw or "-"), ("wan1", "1.1.1.1"), ("wan2", "9.9.9.9")]
     if use_http:
         rows += [("dns", DNS_HOST)] + [(n, HTTP[n][0]) for n in HTTP]
@@ -1059,7 +1203,8 @@ def selftest():
     now = 1000.0
     pts = [(now - 590, 5.0), (now - 300, None), (now - 10, 40.0), (now - 5, "gw")]
     line = bucketize(pts, now, 600, 6)
-    assert len(line) == 6
+    assert len(line) == 6 and len(line[0]) == 2
+    assert bucketize(pts, now, 600, 0) == [] and bucketize(pts, now, 0, 6) == []
     assert line[0][0] == 5.0 and line[1][0] == "" and line[3][0] is None and line[5][0] == "gw"
     assert bucketize([(now - 1, 5.0), (now, 400.0)], now, 600, 1)[0][0] == 202.5
     assert online_peers({"Peer": {
@@ -1166,8 +1311,7 @@ def main():
         return snapshot(not args.no_http)
 
     st = State()
-    st.dev, st.gw, st.route_dev = resolve()
-    st.ip = run(["ipconfig", "getifaddr", st.dev]).strip() if st.dev else ""
+    st.dev, st.gw, st.route_dev, st.ip = resolve()
     st.detail = f"route={st.route_dev or '-'} gw={st.dev or '-'}/{st.gw or '-'}"
     st.mode = compute_mode(st)
     stop = threading.Event()
